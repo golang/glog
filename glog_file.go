@@ -25,6 +25,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -92,9 +93,9 @@ func shortHostname(hostname string) string {
 	return hostname
 }
 
-// logName returns a new log file name containing tag, with start time t, and
-// the name for the symlink for tag.
-func logName(tag string, t time.Time) (name, link string) {
+// logName returns a new log file name containing tag, with start time t and
+// process ID id, and the name for the symlink for tag.
+func logName(tag string, t time.Time, id int) (name, link string) {
 	name = fmt.Sprintf("%s.%s.%s.log.%s.%04d%02d%02d-%02d%02d%02d.%d",
 		program,
 		host,
@@ -106,7 +107,7 @@ func logName(tag string, t time.Time) (name, link string) {
 		t.Hour(),
 		t.Minute(),
 		t.Second(),
-		pid)
+		id)
 	return name, program + "." + tag
 }
 
@@ -140,14 +141,39 @@ func create(tag string, t time.Time, dir string) (f *os.File, filename string, e
 	return nil, "", fmt.Errorf("log: cannot create log: %v", errors.Join(errs...))
 }
 
+const (
+	// When O_EXCL hits an existing file (for example, multiple invocations in the
+	// same second inside PID namespaces sharing a log directory), createInDir
+	// retries with random synthetic IDs in
+	// [syntheticPIDBase, syntheticPIDBase+syntheticPIDRange). The range stays
+	// above Linux PID_MAX_LIMIT (2^22) and within int32 (2^31 - 1) so existing
+	// filename parsers keep matching while making collided files visually
+	// distinctive (1000XXXXXX).
+	syntheticPIDBase  = 1_000_000_000
+	syntheticPIDRange = 1_000_000
+)
+
 func createInDir(dir, tag string, t time.Time) (*os.File, error) {
-	name, link := logName(tag, t)
+	const maxCreateRetries = 15
+	f, err := openLogFile(dir, tag, t, pid)
+	for range maxCreateRetries {
+		if !errors.Is(err, os.ErrExist) {
+			break
+		}
+		f, err = openLogFile(dir, tag, t, syntheticPIDBase+rand.IntN(syntheticPIDRange))
+	}
+	return f, err
+}
+
+func openLogFile(dir, tag string, t time.Time, id int) (*os.File, error) {
+	name, link := logName(tag, t, id)
 	fname := filepath.Join(dir, name)
-	// O_EXCL is important here, as it prevents a vulnerability. The general idea is that logs often
-	// live in an insecure directory (like /tmp), so an unprivileged attacker could create fname in
-	// advance as a symlink to a file the logging process can access, but the attacker cannot. O_EXCL
-	// fails the open if it already exists, thus prevent our this code from opening the existing file
-	// the attacker points us to.
+	// O_EXCL is important here, as it prevents a vulnerability. The general
+	// idea is that logs often live in an insecure directory (like /tmp), so
+	// an unprivileged attacker could create fname in advance as a symlink
+	// to a file the logging process can access, but the attacker cannot.
+	// O_EXCL fails the open if it already exists, thus preventing this code
+	// from opening the existing file the attacker points us to.
 	f, err := os.OpenFile(fname, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0666)
 	if err != nil {
 		return nil, err
