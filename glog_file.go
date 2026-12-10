@@ -129,15 +129,15 @@ func create(tag string, t time.Time, dir string) (f *os.File, filename string, e
 	if len(logDirs) == 0 {
 		return nil, "", errors.New("log: no log dirs")
 	}
-	var lastErr error
+	var errs []error
 	for _, dir := range logDirs {
 		f, err := createInDir(dir, tag, t)
 		if err == nil {
 			return f, f.Name(), nil
 		}
-		lastErr = err
+		errs = append(errs, err)
 	}
-	return nil, "", fmt.Errorf("log: cannot create log: %v", lastErr)
+	return nil, "", fmt.Errorf("log: cannot create log: %v", errors.Join(errs...))
 }
 
 func createInDir(dir, tag string, t time.Time) (*os.File, error) {
