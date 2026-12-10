@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io/ioutil"
 	stdLog "log"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -773,13 +775,158 @@ func TestLogLength(t *testing.T) {
 	}
 }
 
-func TestCreateFailsIfExists(t *testing.T) {
+func parseLogFilenamePID(t *testing.T, path string) int {
+	t.Helper()
+	base := filepath.Base(path)
+	i := strings.LastIndex(base, ".")
+	if i < 0 {
+		t.Fatalf("log filename %q has no PID suffix", path)
+	}
+	got, err := strconv.Atoi(base[i+1:])
+	if err != nil {
+		t.Fatalf("strconv.Atoi(%q) from %q failed: %v", base[i+1:], path, err)
+	}
+	return got
+}
+
+func TestCreateDoesNotFollowSymlink(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	now := time.Now()
-	if _, _, err := create("INFO", now, tmp); err != nil {
-		t.Errorf("create() failed on first call: %v", err)
+
+	target := filepath.Join(tmp, "target")
+	const wantContent = "do not overwrite"
+	if err := os.WriteFile(target, []byte(wantContent), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", target, err)
 	}
-	if _, _, err := create("INFO", now, tmp); err == nil {
-		t.Errorf("create() succeeded on second call, want error")
+
+	canonicalName, _ := logName("INFO", now, pid)
+	planted := filepath.Join(tmp, canonicalName)
+	if err := os.Symlink(target, planted); err != nil {
+		t.Fatalf("os.Symlink(%q, %q) failed: %v", target, planted, err)
+	}
+
+	f, gotPath, err := create("INFO", now, tmp)
+	if err != nil {
+		t.Fatalf("create(%q, %v, %q) failed: %v", "INFO", now, tmp, err)
+	}
+	defer f.Close()
+
+	if _, err := f.WriteString("log payload"); err != nil {
+		t.Fatalf("WriteString(%q) failed: %v", gotPath, err)
+	}
+	if filepath.Dir(gotPath) != tmp {
+		t.Errorf("create(%q, %v, %q) dir = %q, want %q", "INFO", now, tmp, filepath.Dir(gotPath), tmp)
+	}
+	if gotPath == planted {
+		t.Errorf("create(%q, %v, %q) = %q, want distinct path from planted symlink", "INFO", now, tmp, gotPath)
+	}
+	gotPID := parseLogFilenamePID(t, gotPath)
+	if gotPID < syntheticPIDBase || gotPID >= syntheticPIDBase+syntheticPIDRange {
+		t.Errorf("create(%q, %v, %q) synthetic PID = %d, want in [%d, %d)", "INFO", now, tmp, gotPID, syntheticPIDBase, syntheticPIDBase+syntheticPIDRange)
+	}
+
+	gotContent, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", target, err)
+	}
+	if string(gotContent) != wantContent {
+		t.Errorf("target file content = %q, want %q (symlink was followed)", gotContent, wantContent)
+	}
+}
+
+func TestCreateConcurrentCollisions(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	now := time.Date(2026, 11, 23, 8, 7, 1, 0, time.Local)
+
+	const workers = 32
+	type result struct {
+		file *os.File
+		path string
+		err  error
+	}
+	results := make([]result, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Go(func() {
+			<-start
+			f, path, err := create("INFO", now, tmp)
+			results[i] = result{file: f, path: path, err: err}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	seen := make(map[string]bool, workers)
+	canonicalCount := 0
+	for i, r := range results {
+		if r.err != nil {
+			t.Errorf("worker %d: create(%q, %v, %q) failed: %v", i, "INFO", now, tmp, r.err)
+			continue
+		}
+		t.Cleanup(func() { r.file.Close() })
+		if filepath.Dir(r.path) != tmp {
+			t.Errorf("worker %d: create dir = %q, want %q", i, filepath.Dir(r.path), tmp)
+		}
+		if seen[r.path] {
+			t.Errorf("worker %d: duplicate log path %q", i, r.path)
+		}
+		seen[r.path] = true
+
+		gotPID := parseLogFilenamePID(t, r.path)
+		if gotPID == pid {
+			canonicalCount++
+		} else if gotPID < syntheticPIDBase || gotPID >= syntheticPIDBase+syntheticPIDRange {
+			t.Errorf("worker %d: path %q has PID %d, want %d or in [%d, %d)", i, r.path, gotPID, pid, syntheticPIDBase, syntheticPIDBase+syntheticPIDRange)
+		}
+	}
+	if canonicalCount != 1 {
+		t.Errorf("canonical PID file count = %d, want 1", canonicalCount)
+	}
+}
+
+func TestCreateLogDirsCollisionStaysInFirstDir(t *testing.T) {
+	onceLogDirs.Do(createLogDirs)
+	oldLogDirs := logDirs
+	t.Cleanup(func() { logDirs = oldLogDirs })
+
+	firstDir := t.TempDir()
+	secondDir := t.TempDir()
+	logDirs = []string{firstDir, secondDir}
+
+	now := time.Date(2026, 11, 23, 8, 7, 1, 0, time.Local)
+	f1, path1, err := create("INFO", now, "")
+	if err != nil {
+		t.Fatalf("first create(%q, %v, \"\") failed: %v", "INFO", now, err)
+	}
+	defer f1.Close()
+
+	f2, path2, err := create("INFO", now, "")
+	if err != nil {
+		t.Fatalf("second create(%q, %v, \"\") failed: %v", "INFO", now, err)
+	}
+	defer f2.Close()
+
+	if filepath.Dir(path1) != firstDir {
+		t.Errorf("first create dir = %q, want %q", filepath.Dir(path1), firstDir)
+	}
+	if filepath.Dir(path2) != firstDir {
+		t.Errorf("second create dir = %q, want %q (fell back to second dir)", filepath.Dir(path2), firstDir)
+	}
+	if path1 == path2 {
+		t.Errorf("second create path = %q, want distinct path from %q", path2, path1)
+	}
+	gotPID := parseLogFilenamePID(t, path2)
+	if gotPID < syntheticPIDBase || gotPID >= syntheticPIDBase+syntheticPIDRange {
+		t.Errorf("second create synthetic PID = %d, want in [%d, %d)", gotPID, syntheticPIDBase, syntheticPIDBase+syntheticPIDRange)
+	}
+	entries, err := os.ReadDir(secondDir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) failed: %v", secondDir, err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("second dir %q received %d unexpected files, want 0", secondDir, len(entries))
 	}
 }
