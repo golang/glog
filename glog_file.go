@@ -118,11 +118,11 @@ var onceLogDirs sync.Once
 // errors.
 func create(tag string, t time.Time, dir string) (f *os.File, filename string, err error) {
 	if dir != "" {
-		f, name, err := createInDir(dir, tag, t)
-		if err == nil {
-			return f, name, err
+		f, err := createInDir(dir, tag, t)
+		if err != nil {
+			return nil, "", fmt.Errorf("log: cannot create log: %v", err)
 		}
-		return nil, "", fmt.Errorf("log: cannot create log: %v", err)
+		return f, f.Name(), nil
 	}
 
 	onceLogDirs.Do(createLogDirs)
@@ -131,16 +131,16 @@ func create(tag string, t time.Time, dir string) (f *os.File, filename string, e
 	}
 	var lastErr error
 	for _, dir := range logDirs {
-		f, name, err := createInDir(dir, tag, t)
+		f, err := createInDir(dir, tag, t)
 		if err == nil {
-			return f, name, err
+			return f, f.Name(), nil
 		}
 		lastErr = err
 	}
 	return nil, "", fmt.Errorf("log: cannot create log: %v", lastErr)
 }
 
-func createInDir(dir, tag string, t time.Time) (f *os.File, name string, err error) {
+func createInDir(dir, tag string, t time.Time) (*os.File, error) {
 	name, link := logName(tag, t)
 	fname := filepath.Join(dir, name)
 	// O_EXCL is important here, as it prevents a vulnerability. The general idea is that logs often
@@ -148,19 +148,19 @@ func createInDir(dir, tag string, t time.Time) (f *os.File, name string, err err
 	// advance as a symlink to a file the logging process can access, but the attacker cannot. O_EXCL
 	// fails the open if it already exists, thus prevent our this code from opening the existing file
 	// the attacker points us to.
-	f, err = os.OpenFile(fname, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0666)
-	if err == nil {
-		symlink := filepath.Join(dir, link)
-		os.Remove(symlink)        // ignore err
-		os.Symlink(name, symlink) // ignore err
-		if *logLink != "" {
-			lsymlink := filepath.Join(*logLink, link)
-			os.Remove(lsymlink)         // ignore err
-			os.Symlink(fname, lsymlink) // ignore err
-		}
-		return f, fname, nil
+	f, err := os.OpenFile(fname, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0666)
+	if err != nil {
+		return nil, err
 	}
-	return nil, "", err
+	symlink := filepath.Join(dir, link)
+	os.Remove(symlink)        // ignore err
+	os.Symlink(name, symlink) // ignore err
+	if *logLink != "" {
+		lsymlink := filepath.Join(*logLink, link)
+		os.Remove(lsymlink)         // ignore err
+		os.Symlink(fname, lsymlink) // ignore err
+	}
+	return f, nil
 }
 
 // flushSyncWriter is the interface satisfied by logging destinations.
